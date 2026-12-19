@@ -4,6 +4,7 @@ import os
 import re
 import socket
 import ssl
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from cryptography import x509
@@ -65,6 +66,18 @@ def inspect_tls_pqc(host: str, port: int = 443, timeout: int = 6) -> dict:
                 }
     except Exception as exc:
         return {"target": f"{host}:{port}", "error": str(exc), "hndl_quantum_risk": "UNREACHABLE"}
+
+
+def load_targets(cli_targets: list, targets_file: str | None) -> list:
+    targets = list(cli_targets or [])
+    if targets_file:
+        path = Path(targets_file)
+        if path.exists():
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                cleaned = line.strip()
+                if cleaned and not cleaned.startswith("#") and cleaned not in targets:
+                    targets.append(cleaned)
+    return targets
 
 
 def scan_ai_agent_surface(directory: str) -> list:
@@ -139,16 +152,32 @@ def render_markdown_report(report: dict) -> str:
             lines.append(
                 f"- **{f['file']}** (`{f['risk_level']}`) — secrets: {f['potential_hardcoded_secrets']}, LLM: {f['ai_agent_indicators']}, privileges: {f['privileged_capabilities']}"
             )
+
+    lines.extend(
+        [
+            "",
+            "## Remediation Guidance",
+            "- **HNDL / TLS:** Prioritize hybrid key exchange (e.g., X25519MLKEM768) on internet-facing gateways and inventory certificates ahead of deprecation deadlines.",
+            "- **Agent Privileges:** Replace `os.system` or unrestricted `eval`/`exec` with allowlisted subprocess calls, sandboxing, and least-privilege tool scopes.",
+            "- **Secrets Hygiene:** Rotate any exposed keys immediately, keep credentials in `.env` or secret managers, and enforce pre-commit/CI secret scanning.",
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description="PQC CBOM & AI Agent Attack Surface Auditor")
     parser.add_argument("--targets", nargs="*", default=[])
+    parser.add_argument("--targets-file", default=None)
     parser.add_argument("--scan-dir", default=".")
     parser.add_argument("--out", default="reports/audit_report.json")
     parser.add_argument("--md", default="reports/audit_report.md")
+    parser.add_argument("--fail-on-critical", action="store_true")
     args = parser.parse_args()
+
+    targets = load_targets(args.targets, args.targets_file)
+    cbom_results = [inspect_tls_pqc(t) for t in targets]
+    findings = scan_ai_agent_surface(args.scan_dir)
 
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -158,8 +187,8 @@ def main():
             "NIST IR 8547",
             "OWASP LLM Top 10",
         ],
-        "cbom_tls_results": [inspect_tls_pqc(t) for t in args.targets],
-        "ai_agent_surface_findings": scan_ai_agent_surface(args.scan_dir),
+        "cbom_tls_results": cbom_results,
+        "ai_agent_surface_findings": findings,
     }
 
     out_path = Path(args.out)
@@ -172,14 +201,21 @@ def main():
 
     print(f"[+] JSON report: {out_path}")
     print(f"[+] MD report:   {md_path}")
-    for item in report["cbom_tls_results"]:
+    for item in cbom_results:
         if "error" in item:
             print(f"  [!] {item['target']} -> ERROR: {item['error']}")
         else:
             print(
                 f"  [*] {item['target']} | {item['tls_version']} | {item['public_key_algorithm']} | HNDL Risk: {item['hndl_quantum_risk']}"
             )
-    print(f"  [*] AI/Privilege local files flagged: {len(report['ai_agent_surface_findings'])}")
+    print(f"  [*] AI/Privilege local files flagged: {len(findings)}")
+
+    if args.fail_on_critical:
+        has_critical_tls = any(r.get("hndl_quantum_risk") == "CRITICAL" for r in cbom_results)
+        has_critical_ai = any(f.get("risk_level") == "CRITICAL" for f in findings)
+        if has_critical_tls or has_critical_ai:
+            print("[!] Failing due to --fail-on-critical threshold.")
+            sys.exit(1)
 
 
 if __name__ == "__main__":
